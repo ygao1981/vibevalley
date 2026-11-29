@@ -412,17 +412,17 @@ impl Media {
             };
             ApiError::new(BizCode::ProviderRefused, words)
         };
-        self.setting.providers().account(u).map(keyed).ok_or_else(unbound)
+        self.setting.providers().moss_account(u).map(keyed).ok_or_else(unbound)
     }
 
     pub(super) fn on_connection(&self, connection: &str) -> Option<Account> {
-        self.setting.providers().account_on(connection, "").map(keyed)
+        self.setting.providers().moss_account_on(connection, "").map(keyed)
     }
 
     pub(super) fn account_of(&self, r: &Record) -> Result<Account, ApiError> {
         self.setting
             .providers()
-            .account_on(&r.connection, &r.model)
+            .moss_account_on(&r.connection, &r.model)
             .map(keyed)
             .filter(|a| a.fingerprint == r.fingerprint)
             .map(|a| Account { revision: r.revision, ..a })
@@ -1321,6 +1321,86 @@ mod tests {
     use crate::context::{LiveState, Outbox, StateFeed, TaskGroup};
     use crate::service::Service;
     use crate::setting::SettingConfig;
+
+    #[tokio::test]
+    async fn clone_and_resumed_jobs_reject_foreign_accounts_before_network_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::open(dir.path()).await.unwrap();
+        let fetch = Arc::new(vibevalley_kit::net::outbound::MemoryFetch::new());
+        let (_, download) = crate::fake::moss::network();
+        let ctx = Arc::new(Context::new(
+            service.clone(),
+            TaskGroup::new(),
+            Arc::new(LiveState::new()),
+            Arc::new(Outbox::new(service)),
+            Arc::new(StateFeed::new()),
+            vibevalley_core::system_clock(),
+            fetch.clone(),
+            download,
+        ));
+        let setting = Setting::open_async(SettingConfig {
+            home: dir.path().to_path_buf(),
+            work_root: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await;
+        setting
+            .update_providers_async(|_| {
+                Ok(serde_json::from_value(serde_json::json!({
+                    "revision": 1,
+                    "connections": [{ "id": "foreign", "name": "Other provider", "adapter": "openai", "enabled": true, "key": "foreign-test-key" }],
+                    "speech": { "connection": "foreign", "model": "moss-tts-1.5-flash" },
+                    "image": null, "understanding": null, "live": null, "speakers": null,
+                    "voiceDesign": null, "transcription": null, "vision": null
+                }))
+                .unwrap())
+            })
+            .await
+            .unwrap();
+        let old_account = keyed(setting.providers().account_on("foreign", "moss-tts-1.5-flash").unwrap());
+        let storage = Storage::open_async(dir.path(), ctx.clone()).await.unwrap();
+        let jobs = Media::open_async(ctx.clone(), setting, storage.clone()).await.unwrap();
+        assert!(jobs.bound(Use::Speech).is_err());
+        assert!(jobs.on_connection("foreign").is_none());
+
+        let ask = Ask::Speech(MediaSpeechRequest {
+            id: "resume-foreign".into(),
+            text: "synthetic text".into(),
+            voice: "test".into(),
+            format: MediaAudioFormat::Wav,
+            connection: "foreign".into(),
+            revision: 1,
+            streaming: None,
+            asynchronous: None,
+        });
+        let record = Record::new(
+            ask,
+            MediaSource::User {},
+            old_account.connection,
+            old_account.revision,
+            old_account.model,
+            old_account.fingerprint,
+            1_700_000_000_000,
+        );
+        assert!(jobs.account_of(&record).is_err());
+        let error = jobs
+            .clone_voice_async(vibevalley_protocol::MediaCloneRequest {
+                id: "clone-foreign".into(),
+                connection: "foreign".into(),
+                revision: 1,
+                input: "synthetic-sample".into(),
+                name: None,
+                consent: vibevalley_protocol::LitTrue,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.biz_code, BizCode::MediaRefused);
+        assert!(fetch.requests().is_empty());
+        jobs.close();
+        storage.close_async().await;
+        ctx.shutdown(Duration::from_secs(2)).await;
+        ctx.service.close().await;
+    }
 
     #[tokio::test]
     async fn regression_speech_claim_gone_does_not_block_tokio_worker_on_drop() {

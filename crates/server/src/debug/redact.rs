@@ -16,9 +16,16 @@ pub const REDACTED: &str = "[REDACTED]";
 static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+(?:\[REDACTED\]|[A-Za-z0-9\-._~+/=]{4,})").expect("valid bearer regex"));
 
 static TOKEN_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:sk-[A-Za-z0-9_\-]{4,}|ghp_[A-Za-z0-9_\-]{4,}|gho_[A-Za-z0-9_\-]{4,}|github_pat_[A-Za-z0-9_\-]{4,}|xoxb-[A-Za-z0-9_\-]{4,}|AIza[A-Za-z0-9_\-]{4,})")
+    Regex::new(r"\b(?:sk-[A-Za-z0-9_\-]{4,}|ghp_[A-Za-z0-9_\-]{4,}|gho_[A-Za-z0-9_\-]{4,}|github_pat_[A-Za-z0-9_\-]{4,}|xoxb-[A-Za-z0-9_\-]{4,}|AIza[A-Za-z0-9_\-]{4,}|vv_dev_[A-Za-z0-9_\-]{4,}|(?:AKIA|ASIA)[A-Z0-9]{16}\b)")
         .expect("valid token prefix regex")
 });
+
+static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----").expect("valid private key regex")
+});
+
+static PRIVATE_KEY_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----").expect("valid private key header regex"));
 
 static QUOTED_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -76,6 +83,8 @@ fn is_sensitive_key_normalized(lower: &str, compact: &str) -> bool {
         || compact.ends_with("authtoken")
         || compact.ends_with("bearertoken")
         || compact.ends_with("cookie")
+        || compact.ends_with("accesskeyid")
+        || compact.ends_with("secretaccesskey")
         || lower.ends_with("_token")
         || lower.ends_with("-token")
 }
@@ -139,6 +148,14 @@ impl Redactor {
                 text = Cow::Owned(text.replace(secret.as_str(), REDACTED));
                 *count = count.saturating_add(hits as u32);
             }
+        }
+        if text.contains("-----BEGIN ")
+            && let Cow::Owned(next) = PRIVATE_KEY_RE.replace_all(&text, |_caps: &Captures<'_>| {
+                *count = count.saturating_add(1);
+                REDACTED
+            })
+        {
+            text = Cow::Owned(next);
         }
         if text.len() >= 11 && (!text.is_ascii() || contains_ascii_ci(text.as_bytes(), b"bearer")) {
             let mut changed = false;
@@ -322,6 +339,9 @@ impl Redactor {
         if TOKEN_PREFIX_RE.is_match(&text) {
             return Some("unredacted credential prefix found in export bytes".into());
         }
+        if PRIVATE_KEY_HEADER_RE.is_match(&text) {
+            return Some("unredacted private key found in export bytes".into());
+        }
         None
     }
 }
@@ -400,5 +420,53 @@ mod tests {
         let already = redactor.redact_cow("Authorization: Bearer [REDACTED]", &mut count);
         assert!(matches!(already, Cow::Borrowed(_)));
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn exported_terminal_keys_and_device_tokens_are_scrubbed_without_live_settings() {
+        let redactor = Redactor::default();
+        for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+            let key = format!("-----BEGIN {label}-----\nsynthetic-private-material\n-----END {label}-----");
+            let text = format!("terminal output\n{key}\nAKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE vv_dev_synthetic1234\ninputTokens=1200");
+            assert!(redactor.contains_leak(text.as_bytes()).is_some());
+            let mut count = 0;
+            let clean = redactor.redact_str(&text, &mut count);
+            assert!(!clean.contains("synthetic-private-material"));
+            assert!(!clean.contains("IOSFODNN7EXAMPLE"));
+            assert!(!clean.contains("vv_dev_synthetic1234"));
+            assert!(clean.contains("inputTokens=1200"));
+            assert!(redactor.contains_leak(clean.as_bytes()).is_none());
+            assert_eq!(count, 4);
+
+            // Trajectory exports also run over serialized JSONL with escaped
+            // newlines. Redaction must keep that JSON parseable.
+            let encoded = json!({ "output": key, "inputTokens": 1200 }).to_string();
+            let clean_json = redactor.redact_str(&encoded, &mut count);
+            let parsed: Value = serde_json::from_str(&clean_json).unwrap();
+            assert_eq!(parsed["output"], REDACTED);
+            assert_eq!(parsed["inputTokens"], 1200);
+        }
+        assert!(redactor.contains_leak(b"-----BEGIN OPENSSH PRIVATE KEY-----\ntruncated").is_some());
+    }
+
+    #[test]
+    fn structured_aws_credentials_are_redacted_without_scrubbing_usage_counts() {
+        let mut count = 0;
+        let clean = Redactor::default().redact_value(
+            json!({
+                "aws_access_key_id": "synthetic-access-id",
+                "aws_secret_access_key": "synthetic-private-material",
+                "aws_session_token": "synthetic-session-token",
+                "inputTokens": 100,
+                "outputTokens": 20
+            }),
+            &mut count,
+        );
+        assert_eq!(clean["aws_access_key_id"], REDACTED);
+        assert_eq!(clean["aws_secret_access_key"], REDACTED);
+        assert_eq!(clean["aws_session_token"], REDACTED);
+        assert_eq!(clean["inputTokens"], 100);
+        assert_eq!(clean["outputTokens"], 20);
+        assert_eq!(count, 3);
     }
 }

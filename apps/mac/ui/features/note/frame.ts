@@ -1,7 +1,7 @@
 // Sandboxed HTML/CSS/JS assembly for `preview` blocks inside `doc` notes.
 // Strict incognito WebView isolation (never shares host origin); injects strict CSP meta with `connect-src 'none'`.
 
-const limits = [
+export const SANDBOX_CSP = [
   "default-src 'none'",
   "script-src 'unsafe-inline'",
   "style-src 'unsafe-inline'",
@@ -13,16 +13,12 @@ const limits = [
   "base-uri 'none'",
 ].join("; ");
 
-const policy = `<meta http-equiv="Content-Security-Policy" content="${limits}">`;
+const policy = `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">`;
 
-/** The policy as early in the page as it can go: after <head>, else after the doctype (a meta before it would put the
- * page in quirks mode), else first. */
+/** A trusted doctype and policy precede all untrusted bytes. Searching for a head tag can select a comment or raw-text
+ * element and leave the policy inert. Later doctypes are ignored by the HTML parser. */
 export function withPolicy(page: string): string {
-  const head = /<head(\s[^>]*)?>/iu.exec(page);
-  if (head) return page.slice(0, head.index + head[0].length) + policy + page.slice(head.index + head[0].length);
-  const doctype = /^\s*<!doctype[^>]*>/iu.exec(page);
-  if (doctype) return doctype[0] + policy + page.slice(doctype[0].length);
-  return policy + page;
+  return `<!doctype html>${policy}${page}`;
 }
 
 function escapeCloseTag(raw: string, tag: "style" | "script"): string {

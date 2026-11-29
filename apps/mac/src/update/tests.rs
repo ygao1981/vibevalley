@@ -150,17 +150,21 @@ fn swap_failed_marker_recovers_on_startup_and_clears_when_version_matches() {
 }
 
 #[test]
-fn only_a_packaged_tagged_app_asks_and_within_its_own_stage() {
+fn regression_a_packaged_fork_requires_an_explicit_update_feed() {
     assert_eq!(feed_of(None, None, false, "0.4.0"), Feed::Off);
     assert_eq!(feed_of(Some("http://127.0.0.1:1/release.json"), None, false, "0.4.0"), Feed::Off);
     assert_eq!(feed_of(None, Some("file:///dist/release.json"), false, "0.4.0-alpha.1"), Feed::Off);
     assert_eq!(feed_of(None, None, true, "0.0.0"), Feed::Off);
     assert_eq!(feed_of(None, Some("file:///dist/release.json"), true, "0.0.0"), Feed::Off);
     assert_eq!(feed_of(None, None, true, "not a version"), Feed::Off);
-    assert_eq!(feed_of(None, None, true, "0.4.0"), Feed::Stage(Stage::Stable));
-    assert_eq!(feed_of(None, None, true, "0.4.0-beta.2"), Feed::Stage(Stage::Beta));
-    assert_eq!(feed_of(None, None, true, "0.4.0-alpha.1"), Feed::Stage(Stage::Alpha));
-    assert_eq!(feed_of(Some(""), None, true, "0.4.0"), Feed::Stage(Stage::Stable));
+    assert_eq!(feed_of(None, None, true, "0.4.0"), Feed::Off);
+    assert_eq!(feed_of(None, None, true, "0.4.0-beta.2"), Feed::Off);
+    assert_eq!(feed_of(None, None, true, "0.4.0-alpha.1"), Feed::Off);
+    assert_eq!(feed_of(Some(""), None, true, "0.4.0"), Feed::Off);
+    assert_eq!(feed_of(Some("upstream"), None, true, "0.4.0"), Feed::Stage(Stage::Stable));
+    assert_eq!(feed_of(Some("upstream"), None, true, "0.4.0-beta.2"), Feed::Stage(Stage::Beta));
+    assert_eq!(feed_of(Some("upstream"), None, false, "0.4.0"), Feed::Off);
+    assert_eq!(feed_of(Some("upstream"), None, true, "0.0.0"), Feed::Off);
     assert_eq!(feed_of(Some("off"), Some("file:///dist/release.json"), true, "0.4.0-alpha.1"), Feed::Off);
     assert_eq!(
         feed_of(Some("http://127.0.0.1:1/release.json"), Some("file:///dist/release.json"), true, "0.0.0"),
@@ -174,15 +178,15 @@ fn alpha_uses_local_plist_file_feed_while_beta_and_release_ignore_it() {
     assert_eq!(feed_of(None, Some(local), true, "0.1.0-alpha.1"), Feed::Manifest(local.into()));
     assert_eq!(feed_of(Some(""), Some(local), true, "0.1.0-alpha.1"), Feed::Manifest(local.into()));
     // Beta and Release never read local file:// feeds from Info.plist.
-    assert_eq!(feed_of(None, Some(local), true, "0.1.0-beta.1"), Feed::Stage(Stage::Beta));
-    assert_eq!(feed_of(None, Some(local), true, "0.1.0"), Feed::Stage(Stage::Stable));
+    assert_eq!(feed_of(None, Some(local), true, "0.1.0-beta.1"), Feed::Off);
+    assert_eq!(feed_of(None, Some(local), true, "0.1.0"), Feed::Off);
     // Valid https:// plist feeds are accepted across packaged channels; plain http:// is ignored.
     let https = "https://releases.vibevalley.dev/release.json";
     assert_eq!(feed_of(None, Some(https), true, "0.1.0-beta.1"), Feed::Manifest(https.into()));
     assert_eq!(feed_of(None, Some(https), true, "0.1.0"), Feed::Manifest(https.into()));
     assert_eq!(
         feed_of(None, Some("http://127.0.0.1:8787/release.json"), true, "0.1.0-alpha.1"),
-        Feed::Stage(Stage::Alpha)
+        Feed::Off
     );
 }
 

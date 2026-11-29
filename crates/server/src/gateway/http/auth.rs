@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, Uri};
 use axum::response::Response;
 use vibevalley_kit::net::gateway::remote as kit_remote;
-use vibevalley_protocol::{ApiError, BizCode, Caller, Envelope, SCOPE_REMOTE_MACHINE};
+use vibevalley_protocol::{ApiError, BizCode, Caller, Envelope, SCOPE_REMOTE_CLIENT, SCOPE_REMOTE_MACHINE};
 
 use crate::gateway::api::{CallerContext, CallerPrincipal, ClientIdentity, ClientKind, RemoteDeviceIdentity};
 
@@ -71,6 +71,9 @@ async fn authenticate_parts(state: &HttpState, parts: &Parts, allow_query_token:
             return Err(ApiError::new(BizCode::Unauthorized, vibevalley_i18n::t("server.remote.unauthorized", &[])));
         };
         let identity = auth.verify_bearer_async(token.to_string()).await?;
+        if identity.scope != SCOPE_REMOTE_CLIENT {
+            return Err(ApiError::new(BizCode::Forbidden, "client API requires remote:default scope"));
+        }
         return Ok(CallerContext {
             caller: Caller::Remote,
             principal: CallerPrincipal::RemoteDevice {

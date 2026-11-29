@@ -491,9 +491,13 @@ fn remote_supports_all_six_platforms_and_persists_scopes() {
             .unwrap()
             .json()
             .unwrap();
-        assert_eq!(whoami["bizCode"], 0, "{whoami}");
-        assert_eq!(whoami["data"]["device"]["platform"], platform.as_str());
-        assert_eq!(whoami["data"]["device"]["scope"], expected_scope);
+        if expected_scope == SCOPE_REMOTE_MACHINE {
+            assert_eq!(whoami["bizCode"], BizCode::Forbidden.code(), "machine tokens cannot access client RPCs");
+        } else {
+            assert_eq!(whoami["bizCode"], 0, "{whoami}");
+            assert_eq!(whoami["data"]["device"]["platform"], platform.as_str());
+            assert_eq!(whoami["data"]["device"]["scope"], expected_scope);
+        }
     }
 
     // Explicit scope override on pair code (e.g. CLI pairing with machine scope) persists cleanly.
@@ -507,7 +511,7 @@ fn remote_supports_all_six_platforms_and_persists_scopes() {
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(whoami["data"]["device"]["scope"], SCOPE_REMOTE_MACHINE);
+    assert_eq!(whoami["bizCode"], BizCode::Forbidden.code(), "machine tokens cannot access client RPCs");
 
     vibevalley_runtime::rt::block_on(started.close());
 }

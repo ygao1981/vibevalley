@@ -294,6 +294,11 @@ fn validate_binding(next: &Providers, u: Use, b: &ProviderBinding) -> Result<(),
     if model.is_empty() || model.chars().any(char::is_whitespace) || model.encode_utf16().count() > 160 {
         return Err(wrong_model(u));
     }
+    // Media/voice implementations have a fixed MOSS destination. A model's
+    // advertised capability cannot authorize sending another provider's key there.
+    if u.is_moss_media() && (!conn.serves_moss_media() || !u.models().contains(&model)) {
+        return Err(wrong_model(u));
+    }
     if !conn.models.is_empty() {
         let req_cap = u.required_capability();
         let supported = conn

@@ -61,12 +61,22 @@
 ### 设置与钥匙
 
 - **设置优先于启动配置**：DeepSeek 钥匙先取 `settings.json`，空的才用 `ServerConfig` 给的，保存后立刻生效。
-- **钥匙在内存里是 `Secret`**：`settings.json` 一次读成 `Stored`，钥匙封成 `Secret`，`Debug` 只出提示，只在真正发请求处 `expose()`；`setting.get` 只给来源（`settings`/`config`）和末四位。
+- **钥匙在内存里是 `Secret`**：`settings.json` 一次读成 `Stored`，钥匙封成 `Secret`，`Debug` 只出提示；公共设置状态给出来源和末四位。`Secret` 的持久化格式仍是明文，文件权限限制读取，未使用系统钥匙串或应用层加密。
 - **原子写、坏文件留底**：经临时文件改名写入，权限 `0600`；读不懂的文件改名为 `settings.json.bad`，从空设置开始。
 - **就绪状态由服务端算一份**：`status` 为每个功能（助手、生图、理解、语音、对白、音色设计、转写、Live、Vision、电话）给出就绪或缺什么；连接的部分问 `Providers::readiness`。
 - **空间路径**：`SettingsStatus.paths` 给出 `repos`、`worktrees` 的绝对路径。
 - **语音设置只存差异**：`voice` 只存和默认值不同的项。
 - **设备本地外观与动画幅度独立于 `settings.json`**：主题、动画幅度（`Settings.motion`：`off | on | system`，默认 `system`）、界面缩放与终端字体属于单机宿主设置，存在 `state.db` 的 `app.settings` 中，在 `/settings/general` 外观分组经 `host.*`（含 `host.motion`）即时生效并同步到全部托管视图；环境变量 `VIBEVALLEY_NO_ANIMATION=1`（`1` 或 `true`）仅在当前进程将生效动画幅度强制覆盖为 `off`（供 UI 截图与测试使用，不改写用户设置），TSX 页面通过 `apps/mac/ui/design/motion.ts` 统一消费并由 `scripts/audit/ui-tokens.ts` 的 `unmanaged-motion` 规则守护（详见[客户端](docs/subsystems/app.md)）。
+
+### 对话路由和数据接收方
+
+助手和转写润色的请求可以包含用户输入、对话上下文与工具结果。配置的主连接与 `scenePolicies.fallbacks` 决定可接收这份请求的供应商；主连接在输出内容前失败时，路由客户端按声明顺序尝试备用连接。
+
+- **已配置用途只使用声明的接收方**：空模型名和与主绑定相同的模型名使用主连接及显式备用列表。主绑定失效时，保留显式备用列表；没有可用目标就返回错误。不会因机器上存在 DeepSeek 钥匙或其他连接而增加接收方。
+- **显式模型选择保留**：`连接ID/模型`（或供应商前缀）指定首个目标；不带前缀的模型覆盖主连接的模型。备用列表仍由该用途的策略决定。选择跨供应商备用连接会允许向该供应商发送同一份请求。
+- **无用途绑定时的默认连接**：只有该用途既没有主绑定、也没有备用列表时，才使用可用 DeepSeek 连接或启动配置钥匙；没有 DeepSeek 时再选择已有的对话连接。显式 `deepseek/模型` 也可使用启动配置钥匙。该规则用于默认账号选择，不会追加在已配置的用途后面。
+- **媒体与语音单独校验**：固定 MOSS 客户端只接收匹配供应商和 API 地址的媒体账号，见 [AI 服务](docs/subsystems/provider.md#模型和不变量)。
+- **搜索开关有明确范围**：场景的 `webSearch` 控制模型供应商原生搜索参数；它不移除助手的 `web_search`、`web_fetch` 和 `deep_search` 工具。工具搜索可能将查询词发给另一个搜索服务。
 
 ## 怎么走
 
@@ -75,10 +85,11 @@
 
 ## 为什么这样
 
-- **启动配置与设置分开**：启动配置只在开机读一次，设置在运行期由界面原子更新，互不覆盖；两类钥匙在内存里都是 `Secret`，明文不进日志。
+- **启动配置与设置分开**：启动配置只在开机读一次，设置在运行期由界面原子更新，互不覆盖；两类钥匙通过 `Secret` 的格式化实现隐藏明文。业务文本和外部工具输出仍需独立脱敏。
 - **就绪状态由服务端算**：绑定规则只写一处，页面不再推一份，也不等发出去才报错。
 
 ## 怎么验证
 
 - `crates/server/tests/setting.rs`：这里存的钥匙压过启动配置且只显示末四位、有一项不对整份不存、语音只存差异、语音厂商的钥匙只给提示且就绪跟着连接走。
+- `crates/server/tests/provider_routing.rs`：本地假服务验证失败请求不会到达未声明的 DeepSeek；显式备用、显式 DeepSeek 与无绑定时的默认连接仍可用。
 - `apps/mac/ui/design/motion.test.ts`、`apps/mac/ui/app/interactions.test.tsx`、`apps/mac/ui/app/scenarios.test.tsx`、`apps/mac/ui/app/components.test.tsx`：动效辅助函数、设置页（含动画幅度切换与宿主同步）与表单控件的虚拟时钟页面测试（`nsh/test`），配合 `vpx scripts/audit/ui-tokens.ts` 校验未托管动画规则。

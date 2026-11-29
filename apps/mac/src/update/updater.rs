@@ -130,6 +130,8 @@ fn valid_https_url(url: &str) -> bool {
 pub(super) fn feed_of(asked: Option<&str>, plist_feed: Option<&str>, packaged: bool, version: &str) -> Feed {
     match asked {
         Some("off") => Feed::Off,
+        Some("upstream") if packaged && version != "0.0.0" => releases::stage_of(version).map_or(Feed::Off, Feed::Stage),
+        Some("upstream") => Feed::Off,
         Some(url) if !url.is_empty() && packaged => Feed::Manifest(url.to_string()),
         _ if !packaged || version == "0.0.0" => Feed::Off,
         _ => {
@@ -141,7 +143,7 @@ pub(super) fn feed_of(asked: Option<&str>, plist_feed: Option<&str>, packaged: b
             {
                 return Feed::Manifest(feed.to_string());
             }
-            Feed::Stage(stage)
+            Feed::Off
         }
     }
 }

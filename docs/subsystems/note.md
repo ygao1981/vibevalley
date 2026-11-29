@@ -293,7 +293,7 @@ VibeValley 借鉴 Notion 工程体系的核心设计，并按本机 Rust 优先�
 - **JSON 结构化目录 + Rust 内存投影替代动态 SQL DDL 与客户端 WASM SQLite**：为每张用户自定义 Base 表动态建 SQL 表会导致双后端（SQLite/PostgreSQL）DDL 爆炸、Loro CRDT 难以合并以及迁移失控；采用 `"structure/base.json"` + Rust `crates/core/src/note/base.rs` 纯投影后，多视图过滤排序、公式与 CRDT 版本向量天然统一且零前后端计算漂移。
 - **按 `origin` 分桶微批 + `note_suggestion` 防覆盖替代锁表或直接覆盖**：流式 AI 生成若每次字符写入都写 SQLite 并混入人类提交，既会写放大又无法单独撤回 Agent 轮次；`OriginWriteBatcher` + `CommitMeta` + `human_touched_paths` 建议分流同时保障了高吞吐、可追溯撤销与人类内容主权。
 - **外部衍生 `.cover-*` 与 `.preview.json` 隔离于 CRDT**：卡片封面截图与列表摘要属于可重算视图衍生缓存，若写入 `manifest.json` 或 `CollabDoc` 会污染 `seq`、触发无谓的协作同步风暴；隔离存盘确保封面刷新零协同噪声。
-- **不可信网页预览沙箱隔离**：`BlockKind::Preview` 与可执行原型视图一律运行在无 `allow-same-origin`、`connect-src 'none'` 的沙箱容器内，彻底隔离宿主接口与本地文件权限。
+- **不可信网页预览策略**：HTML 预览使用独立的 WebView 数据存储。TS 和 Rust 组装器把受信的 doctype 与 CSP 放在所有输入 HTML 之前，避免注释或脚本中的假 `<head>` 吞掉策略。CSP 限制子资源、连接和表单；它不代替原生宿主的导航控制或操作系统隔离。文件预览与原型预览复用 `frame.ts` 的同一份策略。
 
 ## 还没做的
 

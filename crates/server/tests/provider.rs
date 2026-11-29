@@ -10,7 +10,7 @@ use vibevalley_protocol::{
 };
 use vibevalley_server::context::http::{Fetch, FetchError, Request, Response};
 use vibevalley_server::provider::{Provider, connections_over, infer_model_capabilities};
-use vibevalley_server::setting::{Setting, SettingConfig};
+use vibevalley_server::setting::{Providers, Setting, SettingConfig, Use};
 
 fn empty() -> Value {
     json!({
@@ -87,6 +87,69 @@ fn invalid_connection_changes_are_refused() {
         assert_eq!(e.biz_code, BizCode::ProviderRefused, "case {i}");
         assert!(!e.message.contains("test-key"));
     }
+}
+
+#[test]
+fn media_bindings_require_the_moss_adapter_and_origin_even_with_discovered_capabilities() {
+    for use_ in Use::ALL.into_iter().filter(|u| u.is_moss_media()) {
+        let model = use_.models()[0];
+        for discovered in [false, true] {
+            let mut saved = empty();
+            saved["connections"] = json!([{
+                "id": "foreign", "name": "Other provider", "adapter": "openai",
+                "enabled": true, "key": "foreign-test-key",
+                "models": if discovered {
+                    json!([{ "id": model, "owner": "test", "capabilities": [use_.required_capability()] }])
+                } else { json!([]) }
+            }]);
+            let current: Providers = serde_json::from_value(saved.clone()).unwrap();
+            let binding = json!({ "connection": "foreign", "model": model });
+            for fallback in [false, true] {
+                let mut change = saved.clone();
+                if fallback {
+                    change["scenePolicies"] = json!([{ "scene": use_.scene(), "fallbacks": [binding.clone()] }]);
+                } else {
+                    change[use_.name()] = binding.clone();
+                }
+                let update: ProviderUpdate = serde_json::from_value(change).unwrap();
+                assert_eq!(
+                    connections_over(&current, &update).unwrap_err().biz_code,
+                    BizCode::ProviderRefused,
+                    "foreign provider accepted for {} (discovered={discovered}, fallback={fallback})",
+                    use_.name()
+                );
+            }
+        }
+        let custom_origin = update(|u| {
+            u["connections"][0]["baseUrl"] = json!("https://media.example.invalid/v1");
+            u[use_.name()] = json!({ "connection": "moss", "model": model });
+        });
+        assert_eq!(connections_over(&Default::default(), &custom_origin).unwrap_err().biz_code, BizCode::ProviderRefused);
+    }
+}
+
+#[test]
+fn legacy_media_accounts_fail_closed_without_reassigning_foreign_credentials() {
+    let mut stored = empty();
+    stored["connections"] = json!([
+        { "id": "foreign", "name": "Other provider", "adapter": "openai", "enabled": true, "key": "foreign-test-key" },
+        { "id": "moss", "name": "MOSS", "adapter": "moss", "enabled": true, "key": "moss-test-key" }
+    ]);
+    stored["live"] = json!({ "connection": "foreign", "model": "moss-live-1.0" });
+    stored["scenePolicies"] = json!([{ "scene": "live", "fallbacks": [{ "connection": "moss", "model": "moss-live-1.0" }] }]);
+    let mut providers: Providers = serde_json::from_value(stored).unwrap();
+    assert!(providers.moss_account(Use::Live).is_none());
+    assert!(providers.moss_account_on("foreign", "").is_none());
+    assert!(providers.moss_account_on("foreign", "moss-transcribe-1.0").is_none());
+    assert!(providers.moss_account_on("moss", "").is_some());
+    providers.connections[0].adapter = ProviderConnectionAdapter::Moss;
+    providers.connections[0].base_url = Some("https://media.example.invalid/v1".into());
+    assert!(providers.moss_account(Use::Live).is_none());
+    assert!(providers.moss_account_on("foreign", "").is_none());
+    providers.connections[0].base_url = Some("https://api.mosi.cn/v1/".into());
+    assert!(providers.moss_account(Use::Live).is_some());
+    providers.live.as_mut().unwrap().model = "moss-live-1.0&unexpected=1".into();
+    assert!(providers.moss_account(Use::Live).is_none());
 }
 
 #[test]
@@ -412,7 +475,7 @@ fn verify_auto_fetches_tagged_models_records_failures_and_validates_scene_polici
                     ],
                     "orchestrator": { "connection": "deepseek", "model": "deepseek-chat" },
                     "polish": { "connection": "deepseek", "model": "deepseek-chat" },
-                    "speech": { "connection": "minimax", "model": "speech-02-hd" },
+                    "speech": null,
                     "understanding": null, "image": null, "live": null, "speakers": null,
                     "voiceDesign": null, "transcription": null, "vision": null,
                     "scenePolicies": [

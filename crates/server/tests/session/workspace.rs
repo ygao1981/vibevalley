@@ -38,6 +38,7 @@ struct MockLog {
     permissions: Vec<(String, PermissionDecision)>,
     interactions: Vec<(String, InteractionDecision)>,
     configs: Vec<(Option<String>, Option<String>, Option<PermissionMode>)>,
+    reject_permission_config: bool,
     aborts: usize,
 }
 
@@ -477,6 +478,12 @@ impl Session for MockSession {
         permission_mode: Option<PermissionMode>,
     ) -> BoxFuture<'a, vibevalley_runtime::oar::Result<()>> {
         Box::pin(async move {
+            if permission_mode.is_some() && self.log.lock().unwrap().reject_permission_config {
+                return Err(vibevalley_runtime::oar::AgentError::Unsupported {
+                    option: "permission_mode".into(),
+                    reason: "test runtime cannot change permission policy".into(),
+                });
+            }
             self.log
                 .lock()
                 .unwrap()
@@ -531,6 +538,56 @@ fn recv_until(rx: &mut tokio::sync::mpsc::Receiver<Value>, what: &str, mut pred:
             None => panic!("timed out waiting for {what}; seen: {seen:?}"),
         }
     }
+}
+
+#[test]
+fn unsupported_workspace_permission_change_preserves_live_and_persisted_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_dir = home.path().join("policy-test");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let (runtime, log) = MockRuntime::new("antigravity", vec![]);
+    log.lock().unwrap().reject_permission_config = true;
+    let server = start_with(home.path(), runtime);
+    let call = |op: &str, payload: Value| server.router().call_as(Caller::User, op, payload);
+    let opened = call(
+        "session.openWorkspace",
+        json!({ "runtime": "antigravity", "cwd": cwd, "permissionMode": "bypass" }),
+    );
+    assert_eq!(opened.biz_code, 0, "{}", opened.message);
+    let sid = opened.data.unwrap()["id"].as_str().unwrap().to_string();
+
+    for mode in ["ask", "acceptEdits", "readOnly"] {
+        let changed = call("session.setConfig", json!({ "id": sid, "permissionMode": mode }));
+        assert_eq!(changed.biz_code, BizCode::RuntimeRefused.code(), "{}", changed.message);
+        let reconnected = call(
+            "session.openWorkspace",
+            json!({ "runtime": "antigravity", "cwd": cwd, "sessionId": sid, "permissionMode": mode }),
+        );
+        assert_eq!(reconnected.biz_code, BizCode::RuntimeRefused.code(), "{}", reconnected.message);
+    }
+
+    let current = call("session.openWorkspace", json!({ "runtime": "antigravity", "sessionId": sid }));
+    assert_eq!(current.biz_code, 0, "{}", current.message);
+    assert_eq!(current.data.unwrap()["permissionMode"], "bypass");
+    assert!(log.lock().unwrap().configs.is_empty(), "no unsupported configuration was applied");
+    vibevalley_runtime::rt::block_on(server.close());
+    drop(server);
+
+    let (runtime, log) = MockRuntime::new("antigravity", vec![]);
+    let reopened = start_with(home.path(), runtime);
+    let (sub, mut rx) = reopened.router().subscribe("session.watch", json!({ "id": sid })).unwrap();
+    let state = recv_until(&mut rx, "persisted workspace policy", |v| v["kind"] == "state");
+    assert_eq!(state["permissionMode"], "bypass");
+    let resumed = reopened.router().call_as(
+        Caller::User,
+        "session.openWorkspace",
+        json!({ "runtime": "antigravity", "cwd": cwd, "sessionId": sid }),
+    );
+    assert_eq!(resumed.biz_code, 0, "{}", resumed.message);
+    assert_eq!(log.lock().unwrap().opened.last().unwrap().permission_mode, PermissionMode::Bypass);
+    reopened.router().unsubscribe(sub);
+    vibevalley_runtime::rt::block_on(reopened.close());
 }
 
 #[test]

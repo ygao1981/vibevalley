@@ -378,6 +378,41 @@ fn asr_dictation_and_transcription_work_offline() {
 }
 
 #[test]
+fn stale_foreign_media_bindings_never_reach_voice_clients() {
+    let f = farm(&[]);
+    for (adapter, base_url, live_model) in [
+        ("openai", None, "moss-live-1.0"),
+        ("moss", Some("https://media.example.invalid/v1"), "moss-live-1.0"),
+        ("moss", None, "unknown-live-model"),
+    ] {
+        // Bypass update validation to model old/manually edited settings. The
+        // existing stubs panic if this foreign key ever reaches either client.
+        vibevalley_runtime::rt::block_on(f.app.test_internals().setting.update_providers_async(|_| {
+            Ok(serde_json::from_value(json!({
+                "revision": 1,
+                "connections": [{ "id": "foreign", "name": "Other provider", "adapter": adapter,
+                    "baseUrl": base_url, "enabled": true, "key": "foreign-test-key" }],
+                "live": { "connection": "foreign", "model": live_model },
+                "transcription": { "connection": "foreign", "model": if live_model == "unknown-live-model" { "unknown-asr-model" } else { "moss-transcribe-1.0" } },
+                "image": null, "understanding": null, "speech": null, "speakers": null,
+                "voiceDesign": null, "vision": null
+            })).unwrap())
+        }))
+        .unwrap();
+        assert_ne!(f.ok("voice.moss.verify", json!(null))["problem"], "");
+        assert_eq!(f.voice().grant().unwrap_err().biz_code, BizCode::VoiceUnavailable);
+        assert!(f.voice().asr_line().is_err());
+        assert!(f.voice().moss_line().is_err());
+        assert!(!f.voice().can_transcribe());
+        let wav = pcm16_to_wav(&[1, 0, 2, 0], 16_000, 1);
+        assert_eq!(
+            vibevalley_runtime::rt::block_on(f.voice().transcribe_wav_async(wav)).unwrap_err().biz_code,
+            BizCode::VoiceUnavailable
+        );
+    }
+}
+
+#[test]
 fn asr_transcript_polish_restores_punctuation_and_preserves_empty_fallback() {
     let f = farm(&["我想看一下日志。", "   "]);
     let polished = vibevalley_runtime::rt::block_on(f.voice().polish_transcript_async("呃 那个 我想我想 看一下 日志")).unwrap();

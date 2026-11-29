@@ -131,6 +131,11 @@ impl Use {
         self.scene().required_capability()
     }
 
+    /// These scenes use the fixed MOSS media clients, not the routed chat clients.
+    pub fn is_moss_media(self) -> bool {
+        !matches!(self, Use::Orchestrator | Use::Polish)
+    }
+
     pub fn models(self) -> &'static [&'static str] {
         match self {
             Use::Orchestrator | Use::Polish => &[],
@@ -163,6 +168,20 @@ pub struct Connection {
     pub models: Vec<ProviderModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<ProviderVerification>,
+}
+
+impl Connection {
+    /// Media clients send only to MOSS. A different adapter or configured
+    /// origin must never lend its credentials to those clients.
+    pub fn serves_moss_media(&self) -> bool {
+        self.adapter == ProviderConnectionAdapter::Moss
+            && self
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .is_none_or(|url| url.trim_end_matches('/') == MOSS)
+    }
 }
 
 /// Web search engine configuration stored in `settings.json`.
@@ -325,6 +344,20 @@ impl Providers {
         self.scene_accounts(u.scene()).into_iter().next()
     }
 
+    /// Resolve a media account and check its actual destination at the call
+    /// boundary, including settings loaded from older versions. An invalid
+    /// selected account stops the operation; it does not trigger a new route.
+    pub fn moss_account(&self, u: Use) -> Option<Account> {
+        if !u.is_moss_media() {
+            return None;
+        }
+        let account = self.account(u)?;
+        if !self.usable(&account.connection)?.serves_moss_media() || !u.models().contains(&account.model.as_str()) {
+            return None;
+        }
+        Some(account)
+    }
+
     /// A usable connection's account, whatever is bound to it now: a job goes on with the account it was asked with.
     pub fn account_on(&self, connection: &str, model: &str) -> Option<Account> {
         let c = self.usable(connection)?;
@@ -336,10 +369,19 @@ impl Providers {
         })
     }
 
+    /// Voice cloning and resumed media jobs name a connection directly, so
+    /// they need the same destination check as scene-bound media operations.
+    pub fn moss_account_on(&self, connection: &str, model: &str) -> Option<Account> {
+        if !self.usable(connection)?.serves_moss_media() {
+            return None;
+        }
+        self.account_on(connection, model)
+    }
+
     /// Whether `u` can run, and what it lacks.
     pub fn readiness(&self, u: Use) -> Readiness {
         let lacks = |missing| Readiness::False { ready: LitFalse, missing };
-        if u == Use::Orchestrator {
+        if matches!(u, Use::Orchestrator | Use::Polish) {
             let Some(b) = self.binding(u) else {
                 return if self.connections.iter().any(connection_has_chat) {
                     Readiness::True { ready: LitTrue }
@@ -363,16 +405,16 @@ impl Providers {
             return Readiness::True { ready: LitTrue };
         }
 
-        let req_cap = u.required_capability();
-        let has_media_provider = self.connections.iter().any(|c| {
-            c.adapter == ProviderConnectionAdapter::Moss || (c.enabled && !c.key.is_empty() && c.models.iter().any(|m| m.capabilities.contains(&req_cap)))
-        });
+        let has_media_provider = self.connections.iter().any(Connection::serves_moss_media);
         if !has_media_provider {
             return lacks(Missing::MossAccount);
         }
         let Some(c) = self.binding(u).and_then(|b| self.connections.iter().find(|c| c.id == b.connection)) else {
             return lacks(Missing::Binding);
         };
+        if u.is_moss_media() && !c.serves_moss_media() {
+            return lacks(Missing::MossAccount);
+        }
         if !c.enabled {
             return lacks(Missing::MossOff);
         }
@@ -382,6 +424,9 @@ impl Providers {
             } else {
                 Missing::MossKey
             });
+        }
+        if u.is_moss_media() && self.binding(u).is_some_and(|b| !u.models().contains(&b.model.as_str())) {
+            return lacks(Missing::Binding);
         }
         Readiness::True { ready: LitTrue }
     }
@@ -823,7 +868,7 @@ impl Setting {
                 }
             }
         };
-        let append_deepseek_fallback = |targets: &mut Vec<ResolvedTarget>, seen: &mut HashSet<(String, String)>, default_model: &str| {
+        let push_default_deepseek = |targets: &mut Vec<ResolvedTarget>, seen: &mut HashSet<(String, String)>, default_model: &str| {
             if let Some(ds) = providers
                 .connections
                 .iter()
@@ -861,26 +906,28 @@ impl Setting {
             }
             push_fallbacks(&mut targets, &mut seen);
         } else if !requested.is_empty() && !is_exact_primary {
-            if let Some(b) = primary_binding
-                && let Some(c) = providers.connections.iter().find(|c| c.id == b.connection && key_for(c).is_some())
-            {
-                push_conn(&mut targets, &mut seen, c, requested.to_string());
-            } else if let Some(ds) = providers
-                .connections
-                .iter()
-                .find(|c| c.adapter == ProviderConnectionAdapter::DeepSeek && key_for(c).is_some())
-            {
-                push_conn(&mut targets, &mut seen, ds, requested.to_string());
-            } else if env_deepseek.is_some() {
-                push_env_deepseek(&mut targets, &mut seen, requested.to_string());
-            } else if let Some(c) = providers.connections.iter().find(|c| connection_has_chat(c)) {
-                let model = c
-                    .models
+            if let Some(b) = primary_binding {
+                if let Some(c) = providers.connections.iter().find(|c| c.id == b.connection) {
+                    push_conn(&mut targets, &mut seen, c, requested.to_string());
+                }
+            } else if providers.fallbacks(scene).is_empty() {
+                if let Some(ds) = providers
+                    .connections
                     .iter()
-                    .find(|m| m.capabilities.is_empty() || m.capabilities.contains(&ModelCapability::Chat))
-                    .map(|m| m.id.clone())
-                    .unwrap_or_else(|| requested.to_string());
-                push_conn(&mut targets, &mut seen, c, model);
+                    .find(|c| c.adapter == ProviderConnectionAdapter::DeepSeek && key_for(c).is_some())
+                {
+                    push_conn(&mut targets, &mut seen, ds, requested.to_string());
+                } else if env_deepseek.is_some() {
+                    push_env_deepseek(&mut targets, &mut seen, requested.to_string());
+                } else if let Some(c) = providers.connections.iter().find(|c| connection_has_chat(c)) {
+                    let model = c
+                        .models
+                        .iter()
+                        .find(|m| m.capabilities.is_empty() || m.capabilities.contains(&ModelCapability::Chat))
+                        .map(|m| m.id.clone())
+                        .unwrap_or_else(|| requested.to_string());
+                    push_conn(&mut targets, &mut seen, c, model);
+                }
             }
             push_fallbacks(&mut targets, &mut seen);
         } else {
@@ -890,8 +937,14 @@ impl Setting {
                 push_conn(&mut targets, &mut seen, c, b.model.clone());
             }
             push_fallbacks(&mut targets, &mut seen);
-            append_deepseek_fallback(&mut targets, &mut seen, "deepseek-flash");
-            if targets.is_empty()
+            // A configured scene is an explicit recipient list. Availability
+            // failures must not add an unrelated connection or an environment key.
+            if primary_binding.is_none() && providers.fallbacks(scene).is_empty() {
+                push_default_deepseek(&mut targets, &mut seen, "deepseek-flash");
+            }
+            if primary_binding.is_none()
+                && providers.fallbacks(scene).is_empty()
+                && targets.is_empty()
                 && let Some(c) = providers.connections.iter().find(|c| connection_has_chat(c))
             {
                 let model = c

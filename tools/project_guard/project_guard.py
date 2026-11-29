@@ -169,9 +169,16 @@ def validate_policy(value: Any) -> dict[str, Any]:
     return value
 
 
-def _stat_identity(info: os.stat_result) -> tuple[int, ...]:
+def _stat_identity(info: os.stat_result, *, cross_api: bool = False) -> tuple[int, ...]:
+    # Windows CPython can report creation time from lstat().st_ctime_ns but
+    # metadata change time from fstat().st_ctime_ns (cpython issue #157671).
+    # Use the shared birth time only when comparing those two APIs. Keep the
+    # original ctime in lstat-to-lstat and fstat-to-fstat stability checks.
+    ctime = info.st_ctime_ns
+    if cross_api and os.name == "nt":
+        ctime = getattr(info, "st_birthtime_ns", ctime)
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns, getattr(info, "st_file_attributes", 0))
+            info.st_mtime_ns, ctime, getattr(info, "st_file_attributes", 0))
 
 
 def _reject_link(info: os.stat_result) -> None:
@@ -238,7 +245,7 @@ def stable_read(path: Path, maximum: int) -> bytes:
         with os.fdopen(fd, "rb") as handle:
             opened = os.fstat(handle.fileno())
             _reject_link(opened)
-            if _stat_identity(opened) != _stat_identity(before):
+            if _stat_identity(opened, cross_api=True) != _stat_identity(before, cross_api=True):
                 fail("file_changed", "文件在打开时发生变化，请在稳定副本上重试。")
             data = handle.read(maximum + 1)
             after = os.fstat(handle.fileno())

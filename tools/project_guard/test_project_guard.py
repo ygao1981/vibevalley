@@ -257,6 +257,64 @@ class GuardTests(unittest.TestCase):
         info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=guard.REPARSE_POINT)
         self.assert_blocked(guard._reject_link, info, code="link_rejected")
 
+    def test_windows_cross_api_time_comparison_retains_identity_checks(self):
+        by_path = SimpleNamespace(st_dev=1, st_ino=2, st_mode=stat.S_IFREG | 0o600,
+                                  st_nlink=1, st_size=20, st_mtime_ns=300,
+                                  st_ctime_ns=100, st_birthtime_ns=100, st_file_attributes=0)
+        by_fd = deepcopy(by_path)
+        by_fd.st_ctime_ns = 400
+        with mock.patch.object(guard.os, "name", "nt"):
+            # Equal file identity and creation time, different API meanings of ctime.
+            self.assertEqual(guard._stat_identity(by_path, cross_api=True),
+                             guard._stat_identity(by_fd, cross_api=True))
+            self.assertNotEqual(guard._stat_identity(by_path), guard._stat_identity(by_fd))
+            # No file identity, content metadata, or reparse attribute is discarded.
+            for field in ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size",
+                          "st_mtime_ns", "st_birthtime_ns", "st_file_attributes"):
+                changed = deepcopy(by_fd)
+                setattr(changed, field, getattr(changed, field) + 1)
+                self.assertNotEqual(guard._stat_identity(by_path, cross_api=True),
+                                    guard._stat_identity(changed, cross_api=True), field)
+            # Python 3.11 has no st_birthtime_ns; both APIs then use creation time.
+            del by_path.st_birthtime_ns
+            del by_fd.st_birthtime_ns
+            by_fd.st_ctime_ns = by_path.st_ctime_ns
+            self.assertEqual(guard._stat_identity(by_path, cross_api=True),
+                             guard._stat_identity(by_fd, cross_api=True))
+
+    def test_posix_cross_api_comparison_retains_change_time(self):
+        by_path = SimpleNamespace(st_dev=1, st_ino=2, st_mode=stat.S_IFREG | 0o600,
+                                  st_nlink=1, st_size=20, st_mtime_ns=300,
+                                  st_ctime_ns=100, st_birthtime_ns=100)
+        by_fd = deepcopy(by_path)
+        by_fd.st_ctime_ns = 400
+        with mock.patch.object(guard.os, "name", "posix"):
+            self.assertNotEqual(guard._stat_identity(by_path, cross_api=True),
+                                guard._stat_identity(by_fd, cross_api=True))
+
+    def test_stable_read_after_rewrites_keeps_exact_bytes(self):
+        for data in (b"// revision 01\r\n", b"// revision 02\r\n", b"// revision 03\r\n\x1a"):
+            self.source.write_bytes(data)
+            self.assertEqual(guard.stable_read(self.source, 4096), data)
+
+    def test_descriptor_change_time_during_read_is_still_rejected(self):
+        original = guard.os.fstat
+        calls = 0
+
+        def changed_on_second_call(fd):
+            nonlocal calls
+            calls += 1
+            info = original(fd)
+            if calls != 2:
+                return info
+            fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            fields["st_ctime_ns"] += 1
+            return SimpleNamespace(**fields)
+
+        with mock.patch.object(guard.os, "fstat", side_effect=changed_on_second_call):
+            self.assert_blocked(guard.stable_read, self.source, 4096, code="file_changed")
+        self.assertEqual(calls, 2)
+
     def test_file_replaced_between_lstat_and_open_is_rejected(self):
         original = guard._open_parent
         changed = False

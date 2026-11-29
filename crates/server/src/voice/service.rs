@@ -183,14 +183,14 @@ impl Voice {
     }
 
     pub fn can_transcribe(&self) -> bool {
-        self.setting.providers().account(Use::Transcription).is_some()
+        self.setting.providers().moss_account(Use::Transcription).is_some()
     }
 
     /// The account MOSS Live calls on, or why there is none, as the voice page says it.
     fn live_account(&self) -> Result<Account, ApiError> {
         self.setting
             .providers()
-            .account(Use::Live)
+            .moss_account(Use::Live)
             .ok_or_else(|| unavailable(t("server.voice.moss.noKey", &[]), Some(VoiceFix::Moss)))
     }
 
@@ -455,7 +455,7 @@ impl Voice {
         let account = self
             .setting
             .providers()
-            .account(Use::Transcription)
+            .moss_account(Use::Transcription)
             .ok_or_else(|| unavailable(t("server.voice.moss.noTranscribeKey", &[]), Some(VoiceFix::Moss)))?;
         self.transcriber.transcribe_wav_async(&account.key, &account.model, wav).await.map_err(failed)
     }

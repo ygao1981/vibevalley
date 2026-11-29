@@ -620,6 +620,58 @@ fn auth_extractors_enforce_authenticated_query_local_only_and_local_only_status(
 }
 
 #[test]
+fn machine_tokens_cannot_reach_client_rpc_streams_or_query_downloads() {
+    let fake = Arc::new(FakeServer::new());
+    fake.respond("session.openWorkspace", json!({ "id": "should-not-open" }));
+    let server: Shared = Arc::new(WithRemoteAuth {
+        inner: fake.clone(),
+        auth: Arc::new(StaticRemoteAuth {
+            enabled: true,
+            valid_token: "vv_dev_machine",
+            scope: SCOPE_REMOTE_MACHINE,
+        }),
+    });
+    let remote = serve_remote(server.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let local = serve(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+
+    for listener in [&remote, &local] {
+        let res = agent()
+            .post(format!("{}/api/v1/session/openWorkspace", listener.url()))
+            .header("authorization", "Bearer vv_dev_machine")
+            .json(&json!({ "runtime": "claude", "permissionMode": "bypass" }))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 403);
+        assert_eq!(res.json::<Value>().unwrap()["bizCode"], BizCode::Forbidden.code());
+
+        for path in [
+            "/api/v1/slice/sessions?once=1",
+            "/api/v1/live",
+            "/api/v1/subscribe/session.watch?payload=%7B%22id%22%3A%22s1%22%7D",
+            "/api/v1/attachment/a1?token=vv_dev_machine",
+        ] {
+            let mut req = agent().get(format!("{}{path}", listener.url())).timeout(Duration::from_secs(2));
+            if !path.contains("token=") {
+                req = req.header("authorization", "Bearer vv_dev_machine");
+            }
+            let res = req.send().unwrap();
+            assert_eq!(res.status().as_u16(), 403, "machine token reached {path}");
+            assert_eq!(res.json::<Value>().unwrap()["bizCode"], BizCode::Forbidden.code());
+        }
+
+        let res = agent()
+            .get(format!("{}/api/v1/machine/ws", listener.url()))
+            .header("authorization", "Bearer vv_dev_machine")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 503, "machine scope still passes MachineAuth and reaches the absent bus");
+    }
+    assert!(fake.calls().is_empty(), "rejected machine requests must never reach the business router");
+}
+
+#[test]
 fn tokio_util_streaming_upload_and_ranged_download_enforce_bounds_timeout_and_truncation() {
     // 1. StreamReader + SyncIoBridge multi-chunk upload.
     vibevalley_runtime::rt::block_on(async {

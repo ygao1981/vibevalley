@@ -10,7 +10,7 @@ use super::{
     RuntimeRefParseError,
 };
 use vibevalley_oar::scripted::{Script, ScriptedRuntime};
-use vibevalley_oar::{ContentBlock, EventKind, Registry, Runtime, SessionOptions};
+use vibevalley_oar::{AgentError, ContentBlock, EventKind, PermissionMode, Registry, Runtime, SessionOptions};
 
 struct MockMachine {
     machine_id: String,
@@ -478,6 +478,7 @@ async fn remote_runtime_open_forwards_typed_dispatch_meta_without_env_smuggling(
     let _session = runtime
         .open(SessionOptions {
             cwd: PathBuf::from("/local/unused"),
+            permission_mode: PermissionMode::Bypass,
             env: vec![("CUSTOM_FLAG".into(), "1".into())],
             remote_dispatch: Some(meta),
             ..Default::default()
@@ -527,6 +528,7 @@ async fn remote_runtime_open_supports_directoryless_session() {
 
     let _session = runtime
         .open(SessionOptions {
+            permission_mode: PermissionMode::Bypass,
             remote_dispatch: Some(RemoteDispatchMeta {
                 session_id: Some("s-dirless".into()),
                 ..Default::default()
@@ -572,6 +574,7 @@ async fn remote_runtime_open_falls_back_to_mcp_bearer_token_when_meta_token_abse
 
     let _session = runtime
         .open(SessionOptions {
+            permission_mode: PermissionMode::Bypass,
             remote_dispatch: Some(RemoteDispatchMeta {
                 session_id: Some("s99".into()),
                 ..Default::default()
@@ -618,6 +621,7 @@ async fn remote_session_evicts_slow_event_subscriber_when_bounded_channel_fills(
 
     let session = runtime
         .open(SessionOptions {
+            permission_mode: PermissionMode::Bypass,
             remote_dispatch: Some(RemoteDispatchMeta {
                 session_id: Some("s-bp".into()),
                 ..Default::default()
@@ -653,4 +657,82 @@ async fn remote_session_evicts_slow_event_subscriber_when_bounded_channel_fills(
     }
     assert_eq!(slow_count, EVENT_SUBSCRIBER_CAPACITY);
     assert!(slow_rx.recv().await.is_none(), "slow subscriber must be evicted and closed");
+}
+
+#[tokio::test]
+async fn remote_runtime_rejects_unenforced_permissions_before_dispatch() {
+    use tokio::sync::mpsc;
+
+    use super::RemoteMachine;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let machine = RemoteMachine::new(&remote_hello("policy-test"), 1, tx, 1_000);
+    let runtime = machine.runtime("claude").expect("remote runtime");
+
+    for permission_mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan] {
+        let result = runtime
+            .open(SessionOptions {
+                permission_mode,
+                request_timeout: Some(Duration::from_millis(50)),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(result, Err(AgentError::Unsupported { option, .. }) if option == "permission_mode"));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "refused policy must send no machine frame");
+    }
+
+    for (allowed_tools, disallowed_tools) in [(vec!["Read".into()], vec![]), (vec![], vec!["Bash".into()])] {
+        let result = runtime
+            .open(SessionOptions {
+                permission_mode: PermissionMode::Bypass,
+                allowed_tools,
+                disallowed_tools,
+                request_timeout: Some(Duration::from_millis(50)),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(result, Err(AgentError::Unsupported { option, .. }) if option == "tool_permissions"));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "refused tools must send no machine frame");
+    }
+}
+
+#[tokio::test]
+async fn remote_session_rejects_unenforced_permission_change_without_sending_input() {
+    use tokio::sync::mpsc;
+    use vibevalley_protocol::{MachineSessionOpened, MachineWireFrame};
+
+    use super::RemoteMachine;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let machine = RemoteMachine::new(&remote_hello("config-test"), 1, tx, 1_000);
+    let runtime = machine.runtime("claude").expect("remote runtime");
+    let responder_machine = Arc::clone(&machine);
+    let responder = tokio::spawn(async move {
+        let Some(MachineWireFrame::MachineSessionOpen(open)) = rx.recv().await else {
+            panic!("expected session.open");
+        };
+        responder_machine.handle_session_opened(MachineSessionOpened {
+            request_id: open.request_id,
+            session_id: open.session_id,
+            ok: true,
+            workdir: None,
+            error: None,
+        });
+        rx
+    });
+    let session = runtime
+        .open(SessionOptions {
+            permission_mode: PermissionMode::Bypass,
+            request_timeout: Some(Duration::from_secs(1)),
+            ..Default::default()
+        })
+        .await
+        .expect("explicit bypass session opens");
+    let mut rx = responder.await.expect("open responder");
+
+    for permission_mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan] {
+        let result = session.set_config(None, None, Some(permission_mode)).await;
+        assert!(matches!(result, Err(AgentError::Unsupported { option, .. }) if option == "permission_mode"));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "refused change must send no session input");
+    }
 }

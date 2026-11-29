@@ -7,6 +7,9 @@ import { api, reasonOf } from "../../../infra/api";
 import { saveFile } from "../../../infra/attachmentFile";
 import { followNote } from "../../../infra/gateway";
 import { transport } from "../../../infra/transport";
+import { withPolicy } from "../frame";
+
+export { SANDBOX_CSP } from "../frame";
 
 function isTextMime(mime: string, path: string): boolean {
   if (mime.startsWith("text/") || mime === "application/json" || mime === "application/javascript" || mime === "image/svg+xml") return true;
@@ -275,28 +278,6 @@ export async function saveTextFile(filename: string, mime: string, text: string)
   return saveBase64File(filename, mime, utf8ToBase64(text));
 }
 
-export const SANDBOX_CSP = [
-  "default-src 'none'",
-  "script-src 'unsafe-inline'",
-  "style-src 'unsafe-inline'",
-  "img-src data: blob:",
-  "font-src data:",
-  "media-src data: blob:",
-  "connect-src 'none'",
-  "form-action 'none'",
-  "base-uri 'none'",
-].join("; ");
-
-const SANDBOX_POLICY_META = `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">`;
-
-function injectSandboxPolicy(page: string): string {
-  const head = /<head(\s[^>]*)?>/iu.exec(page);
-  if (head) return page.slice(0, head.index + head[0].length) + SANDBOX_POLICY_META + page.slice(head.index + head[0].length);
-  const doctype = /^\s*<!doctype[^>]*>/iu.exec(page);
-  if (doctype) return doctype[0] + SANDBOX_POLICY_META + page.slice(doctype[0].length);
-  return SANDBOX_POLICY_META + page;
-}
-
 function escapeCloseTag(raw: string, tag: "style" | "script"): string {
   return raw.replace(new RegExp(`</${tag}`, "giu"), `<\\/${tag}`);
 }
@@ -331,5 +312,5 @@ export function buildSandboxedHtml(files: ReadonlyMap<string, string>, entryPath
     return `<script${isModule ? ' type="module"' : ""}>\n${escapeCloseTag(js, "script")}\n</script>`;
   });
 
-  return injectSandboxPolicy(assembled);
+  return withPolicy(assembled);
 }

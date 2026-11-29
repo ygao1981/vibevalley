@@ -5,10 +5,23 @@ import { expect, test } from "nsh/test";
 
 import { buildPrototypeDocument, withPolicy } from "./frame";
 
-test("the policy goes in after <head>, else after the doctype, else first", () => {
-  expect(withPolicy("<html><head><title>x</title></head></html>")).toMatch(/^<html><head><meta http-equiv="Content-Security-Policy"/u);
-  expect(withPolicy("<!doctype html><p>x</p>")).toMatch(/^<!doctype html><meta http-equiv/u);
-  expect(withPolicy("<p>x</p>")).toMatch(/^<meta http-equiv/u);
+test("regression: the preview policy precedes every untrusted byte", () => {
+  const pages = [
+    "<html><head><title>x</title></head></html>",
+    "<!doctype html><p>x</p>",
+    "<p>x</p>",
+    "<!doctype html><!-- <head> --><html><head></head><body>x</body></html>",
+    '<script>const example = "<head>";</script><p>x</p>',
+    "<textarea><head></textarea><p>x</p>",
+    "<template><head></head></template><p>x</p>",
+    '<!doctype html PUBLIC "<head>"><p>x</p>',
+  ];
+  for (const page of pages) {
+    const result = withPolicy(page);
+    expect(result).toMatch(/^<!doctype html><meta http-equiv="Content-Security-Policy"/u);
+    expect(result.endsWith(page)).toBe(true);
+    expect(result.slice(0, result.length - page.length)).toContain("connect-src 'none'");
+  }
 });
 
 test("buildPrototypeDocument inlines local CSS/JS and enforces strict CSP with connect-src none", () => {

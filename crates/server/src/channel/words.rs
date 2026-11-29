@@ -333,74 +333,6 @@ pub fn links_in(text: &str) -> Vec<String> {
     out
 }
 
-/// `privateAddress`: one only this computer, its network or its cloud
-/// reaches.
-pub fn private_address(ip: &std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    let v4 = match ip {
-        IpAddr::V4(v4) => Some(*v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-    };
-    if let Some(v4) = v4 {
-        let [a, b, ..] = v4.octets();
-        return a == 0
-            || a == 10
-            || a == 127
-            || (a == 169 && b == 254)
-            || (a == 172 && (16..=31).contains(&b))
-            || (a == 192 && b == 168)
-            || (a == 100 && (64..=127).contains(&b))
-            || a >= 224;
-    }
-    let IpAddr::V6(v6) = ip else { return true };
-    let s = v6.segments();
-    v6.is_unspecified() || v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
-}
-
-/// `reachable`: http(s), no credentials, not a local name, and every
-/// address the name has is on the public web.
-pub fn reachable(url: &url::Url, resolve: &dyn Fn(&str, u16) -> Vec<std::net::IpAddr>) -> bool {
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return false;
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(host) = url.host_str() else { return false };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
-        return false;
-    }
-    let addresses = resolve(host, url.port_or_known_default().unwrap_or(80));
-    !addresses.is_empty() && addresses.iter().all(|a| !private_address(a))
-}
-
-async fn resolve_all_async(host: &str, port: u16) -> Vec<std::net::IpAddr> {
-    if let Ok(ip) = host.parse() {
-        return vec![ip];
-    }
-    tokio::net::lookup_host((host, port))
-        .await
-        .map(|addrs| addrs.map(|s| s.ip()).collect())
-        .unwrap_or_default()
-}
-
-async fn reachable_async(url: &url::Url) -> bool {
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return false;
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(host) = url.host_str() else { return false };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
-        return false;
-    }
-    let addresses = resolve_all_async(host, url.port_or_known_default().unwrap_or(80)).await;
-    !addresses.is_empty() && addresses.iter().all(|a| !private_address(a))
-}
-
 static META_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<meta\s+[^>]*>").expect("meta"));
 static META_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:property|name)\s*=\s*["']([^"']+)["']"#).expect("name"));
 static META_CONTENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)content\s*=\s*["']([^"']*)["']"#).expect("content"));
@@ -462,60 +394,13 @@ pub fn embed_of(url: &str, html: &str) -> Option<Embed> {
 /// `readEmbed`: asynchronously reads a link's preview without blocking an OS thread,
 /// or returns none when it cannot be read (not public, not a page, too slow, too big).
 pub async fn read_embed_async(link: &str) -> Option<Embed> {
-    let mut url = url::Url::parse(link).ok()?;
-    let client = crate::context::http::no_redirect_client().ok()?.clone();
-    for _ in 0..=REDIRECTS_MAX {
-        if !reachable_async(&url).await {
-            return None;
-        }
-        let mut res = client
-            .get(url.as_str())
-            .timeout(EMBED_TIMEOUT)
-            .header("accept", "text/html")
-            .header("user-agent", "VibeValley link preview")
-            .send()
-            .await
-            .ok()?;
-        let status = res.status().as_u16();
-        if (300..400).contains(&status) {
-            let next = res.headers().get("location").and_then(|v| v.to_str().ok())?;
-            url = url.join(next).ok()?;
-            continue;
-        }
-        let html = res
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .contains("text/html");
-        if !(200..300).contains(&status) || !html {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        loop {
-            let chunk = match res.chunk().await {
-                Ok(Some(c)) => c,
-                Ok(None) => break,
-                Err(_) => {
-                    if bytes.is_empty() {
-                        return None;
-                    }
-                    break;
-                }
-            };
-            let remaining = BODY_MAX.saturating_sub(bytes.len());
-            if remaining == 0 {
-                break;
-            }
-            let take = chunk.len().min(remaining);
-            bytes.extend_from_slice(&chunk[..take]);
-            if bytes.len() >= BODY_MAX {
-                break;
-            }
-        }
-        return embed_of(link, &String::from_utf8_lossy(&bytes));
+    let page = vibevalley_kit::net::outbound::PublicDownload::get_bytes_with_redirects_async(link, EMBED_TIMEOUT, BODY_MAX, REDIRECTS_MAX)
+        .await
+        .ok()?;
+    if !page.media_type.eq_ignore_ascii_case("text/html") {
+        return None;
     }
-    None
+    embed_of(page.url.as_str(), &String::from_utf8_lossy(&page.bytes))
 }
 
 #[cfg(test)]
@@ -523,6 +408,21 @@ mod tests {
     use vibevalley_protocol::ParticipantId;
 
     use super::*;
+
+    #[tokio::test]
+    async fn regression_link_previews_reject_local_non_https_and_alternate_ports() {
+        for link in [
+            "http://example.com/",
+            "https://127.0.0.1/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://user:secret@example.com/",
+            "https://example.com:8443/",
+        ] {
+            assert!(read_embed_async(link).await.is_none(), "{link} must be rejected before DNS or HTTP");
+        }
+    }
 
     fn named(text: &str) -> Vec<String> {
         mentions_in(
@@ -618,6 +518,8 @@ mod tests {
 
     #[test]
     fn private_addresses_are_never_read() {
+        use vibevalley_kit::net::outbound::{is_forbidden_ip, public_https, validate_resolved_addrs};
+
         for ip in [
             "127.0.0.1",
             "10.0.0.2",
@@ -630,16 +532,16 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
         ] {
-            assert!(private_address(&ip.parse().unwrap()), "{ip}");
+            assert!(is_forbidden_ip(ip.parse().unwrap()), "{ip}");
         }
-        assert!(!private_address(&"93.184.216.34".parse().unwrap()));
-        let at = |ips: &'static [&'static str]| move |_: &str, _: u16| ips.iter().map(|i| i.parse().unwrap()).collect();
+        assert!(!is_forbidden_ip("93.184.216.34".parse().unwrap()));
         let u = |s: &str| url::Url::parse(s).unwrap();
-        assert!(reachable(&u("https://example.com"), &at(&["93.184.216.34"])));
-        assert!(!reachable(&u("https://example.com"), &at(&["93.184.216.34", "10.0.0.1"])));
-        assert!(!reachable(&u("http://localhost:8787"), &at(&["127.0.0.1"])));
-        assert!(!reachable(&u("file:///etc/passwd"), &at(&["93.184.216.34"])));
-        assert!(!reachable(&u("https://user:pw@example.com"), &at(&["93.184.216.34"])));
+        assert!(public_https(&u("https://example.com")));
+        assert!(validate_resolved_addrs(&["93.184.216.34:443".parse().unwrap()]).is_ok());
+        assert!(validate_resolved_addrs(&["93.184.216.34:443".parse().unwrap(), "10.0.0.1:443".parse().unwrap()]).is_err());
+        assert!(!public_https(&u("http://localhost:8787")));
+        assert!(!public_https(&u("file:///etc/passwd")));
+        assert!(!public_https(&u("https://user:pw@example.com")));
     }
 
     #[test]

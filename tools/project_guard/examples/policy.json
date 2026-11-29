@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "project_id": "warehouse-simulation-demo",
+  "classification": "internal",
+  "destination": "local",
+  "approved_provider": null,
+  "purpose": "审查合成仓储仿真的状态转换",
+  "files": ["src/TaskState.cs", "docs/task.md"],
+  "limits": {
+    "max_files": 10,
+    "max_file_bytes": 65536,
+    "max_total_bytes": 262144
+  }
+}

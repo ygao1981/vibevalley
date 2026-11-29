@@ -569,6 +569,18 @@ impl Runtime for RemoteRuntime {
 
     fn open(&self, opts: SessionOptions) -> BoxFuture<'_, OarResult<Arc<dyn Session>>> {
         Box::pin(async move {
+            if opts.permission_mode != PermissionMode::Bypass {
+                return Err(AgentError::Unsupported {
+                    option: "permission_mode".into(),
+                    reason: "remote protocol cannot enforce Ask, AcceptEdits, or Plan; use a local runtime with the required policy".into(),
+                });
+            }
+            if !opts.disallowed_tools.is_empty() || !opts.allowed_tools.is_empty() {
+                return Err(AgentError::Unsupported {
+                    option: "tool_permissions".into(),
+                    reason: "remote protocol cannot enforce tool allowlists or denylists".into(),
+                });
+            }
             if self.machine.status() != MachineStatus::Online {
                 return Err(AgentError::NotAvailable(format!("machine `{}` is offline", self.machine.machine_id)));
             }
@@ -1036,8 +1048,14 @@ impl Session for RemoteSession {
         })
     }
 
-    fn set_config<'a>(&'a self, model: Option<&'a str>, effort: Option<&'a str>, _permission_mode: Option<PermissionMode>) -> BoxFuture<'a, OarResult<()>> {
+    fn set_config<'a>(&'a self, model: Option<&'a str>, effort: Option<&'a str>, permission_mode: Option<PermissionMode>) -> BoxFuture<'a, OarResult<()>> {
         Box::pin(async move {
+            if permission_mode.is_some_and(|mode| mode != PermissionMode::Bypass) {
+                return Err(AgentError::Unsupported {
+                    option: "permission_mode".into(),
+                    reason: "remote protocol cannot change the running permission policy; close the session and use a local runtime".into(),
+                });
+            }
             self.inner
                 .send_input_async(MachineInputKind::SetConfig, None, model.map(String::from), effort.map(String::from), None)
                 .await?;

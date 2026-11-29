@@ -155,7 +155,8 @@ async fn apply_live_workspace_config_async(agent: &dyn vibevalley_runtime::oar::
         .set_config(input.model.as_deref(), input.effort.as_deref(), input.permission_mode.map(to_oar_permission))
         .await
     {
-        Ok(()) | Err(AgentError::Unsupported { .. }) => Ok(()),
+        Ok(()) => Ok(()),
+        Err(AgentError::Unsupported { .. }) if input.permission_mode.is_none() => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
@@ -816,7 +817,8 @@ impl SessionEngine {
         }
         if let Some(agent) = self.live_agent(&session.id) {
             match agent.set_config(model_opt, effort_opt, input.permission_mode.map(to_oar_permission)).await {
-                Ok(()) | Err(AgentError::Unsupported { .. }) => {}
+                Ok(()) => {}
+                Err(AgentError::Unsupported { .. }) if input.permission_mode.is_none() => {}
                 Err(e) => return Err(e.into()),
             }
         }

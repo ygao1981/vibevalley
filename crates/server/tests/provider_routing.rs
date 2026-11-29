@@ -4,16 +4,148 @@
 
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::Router;
+use axum::http::{StatusCode, header};
+use axum::routing::post;
 use serde_json::json;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use vibevalley_protocol::{BizCode, ProviderConnectionAdapter, ProviderScene, ProviderUpdate, ProviderVerifyRequest, WebSearchEngine};
-use vibevalley_runtime::agent::{OpenAiDialect, Price, ProviderEndpoint, SearchProviderKind, model_price};
+use vibevalley_runtime::agent::ai::retry::RetryPolicy;
+use vibevalley_runtime::agent::{ChatRequest, Message, ModelClient, OpenAiDialect, Price, ProviderEndpoint, RoutedModelClient, SearchProviderKind, model_price};
 use vibevalley_server::context::http::{Fetch, FetchError, Request, Response};
 use vibevalley_server::provider::{Provider, connections_over};
 use vibevalley_server::setting::{Setting, SettingConfig};
 
 fn mock_fetch(handler: impl Fn(Request) -> Result<Response, FetchError> + Send + Sync + 'static) -> Arc<dyn Fetch> {
     Arc::new(handler)
+}
+
+async fn mock_chat_provider(success: bool, hits: Arc<AtomicUsize>) -> (String, DropGuard) {
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if success {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        concat!(
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"approved fallback\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                    )
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":{"message":"synthetic outage"}}"#,
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cancel = CancellationToken::new();
+    let guard = cancel.clone().drop_guard();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).with_graceful_shutdown(cancel.cancelled_owned()).await;
+    });
+    (url, guard)
+}
+
+#[tokio::test]
+async fn a_polish_request_only_fails_over_to_an_explicitly_configured_recipient() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let other_hits = Arc::new(AtomicUsize::new(0));
+    let (primary_url, _primary_guard) = mock_chat_provider(false, primary_hits.clone()).await;
+    let (other_url, _other_guard) = mock_chat_provider(true, other_hits.clone()).await;
+    let setting = Setting::open_async(SettingConfig {
+        home: dir.path().into(),
+        work_root: dir.path().into(),
+        deepseek_api_key: "synthetic-env-key".into(),
+        ..Default::default()
+    })
+    .await;
+    let mut update = json!({
+        "revision": 0,
+        "connections": [
+            { "id": "primary", "name": "Primary", "adapter": "openai", "enabled": true, "key": "synthetic-primary", "baseUrl": primary_url },
+            { "id": "ds", "name": "DeepSeek", "adapter": "deepseek", "enabled": true, "key": "synthetic-deepseek", "baseUrl": other_url }
+        ],
+        "orchestrator": null, "polish": { "connection": "primary", "model": "polish-test" },
+        "image": null, "understanding": null, "speech": null, "live": null,
+        "speakers": null, "voiceDesign": null, "transcription": null, "vision": null,
+        "scenePolicies": []
+    });
+    let parsed = serde_json::from_value(update.clone()).unwrap();
+    setting.update_providers_async(|cur| connections_over(cur, &parsed)).await.unwrap();
+    let resolver_setting = setting.clone();
+    let client = RoutedModelClient::new(Arc::new(move |model| resolver_setting.resolve_routed_plan(ProviderScene::Polish, model)))
+        .with_retry(RetryPolicy::none());
+    // ASR polishing supplies the exact bound model, which used to append DeepSeek.
+    let request = ChatRequest {
+        model: "polish-test".into(),
+        messages: vec![Message::user("synthetic private transcript")],
+        ..Default::default()
+    };
+    assert!(client.complete(&request, &mut |_| {}).await.is_err());
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+    update["revision"] = json!(1);
+    update["scenePolicies"] = json!([{ "scene": "polish", "fallbacks": [{ "connection": "ds", "model": "deepseek-flash" }] }]);
+    let parsed = serde_json::from_value(update).unwrap();
+    setting.update_providers_async(|cur| connections_over(cur, &parsed)).await.unwrap();
+    let answer = client.complete(&request, &mut |_| {}).await.unwrap();
+    assert_eq!(answer.message.content.as_deref(), Some("approved fallback"));
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(other_hits.load(Ordering::SeqCst), 1);
+
+    let explicit = ChatRequest { model: "ds/deepseek-flash".into(), ..request };
+    assert!(client.complete(&explicit, &mut |_| {}).await.is_ok());
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(other_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_unavailable_bound_provider_does_not_select_an_unrelated_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let setting = Setting::open_async(SettingConfig {
+        home: dir.path().into(),
+        work_root: dir.path().into(),
+        deepseek_api_key: "synthetic-env-key".into(),
+        ..Default::default()
+    })
+    .await;
+    // With no scene bindings, an explicitly supplied DeepSeek key is still a
+    // supported default provider; removing failover does not disable DeepSeek.
+    let default_plan = setting.resolve_routed_plan(ProviderScene::Orchestrator, "");
+    assert_eq!(default_plan.targets.len(), 1);
+    assert!(matches!(&default_plan.targets[0].endpoint, ProviderEndpoint::OpenAiCompat { dialect: OpenAiDialect::DeepSeek, .. }));
+    setting
+        .update_providers_async(|_| {
+            Ok(serde_json::from_value(json!({
+                "connections": [
+                    { "id": "disabled", "name": "Primary", "adapter": "openai", "enabled": false, "key": "synthetic-primary" },
+                    { "id": "other", "name": "Other", "adapter": "anthropic", "enabled": true, "key": "synthetic-other" }
+                ],
+                "orchestrator": { "connection": "disabled", "model": "bound-model" },
+                "image": null, "understanding": null, "speech": null, "live": null,
+                "speakers": null, "voiceDesign": null, "transcription": null, "vision": null
+            }))
+            .unwrap())
+        })
+        .await
+        .unwrap();
+    for requested in ["", "bound-model", "override-model"] {
+        assert!(setting.resolve_routed_plan(ProviderScene::Orchestrator, requested).targets.is_empty(), "unexpected route for {requested}");
+    }
+    assert_eq!(setting.resolve_routed_plan(ProviderScene::Orchestrator, "deepseek/deepseek-flash").targets.len(), 1);
 }
 
 #[test]
@@ -63,10 +195,10 @@ fn resolve_routed_plan_covers_all_adapters_and_priority_tiers() {
         .unwrap();
         setting.update_providers_async(|cur| connections_over(cur, &update)).await.unwrap();
 
-        // Priority 3: empty or exact primary bound model -> primary + fallbacks + DeepSeek env fallback + web_search.
+        // Priority 3: empty or exact primary bound model -> only the primary and explicit fallbacks.
         let primary_plan = setting.resolve_routed_plan(ProviderScene::Orchestrator, "");
         assert!(primary_plan.web_search);
-        assert_eq!(primary_plan.targets.len(), 4);
+        assert_eq!(primary_plan.targets.len(), 3);
         assert!(matches!(
             &primary_plan.targets[0].endpoint,
             ProviderEndpoint::Anthropic { base_url, key: Some(k) }
@@ -86,10 +218,7 @@ fn resolve_routed_plan_covers_all_adapters_and_priority_tiers() {
             }
         ));
         assert_eq!(primary_plan.targets[2].model, "anthropic/claude-sonnet-4");
-        assert!(matches!(
-            &primary_plan.targets[3].endpoint,
-            ProviderEndpoint::OpenAiCompat { dialect: OpenAiDialect::DeepSeek, key: Some(k), .. } if k == "sk-env-deepseek"
-        ));
+        assert_eq!(setting.resolve_routed_plan(ProviderScene::Orchestrator, "claude-sonnet-4-5").targets.len(), 3);
 
         // Priority 2: non-empty unprefixed model != primary -> routes via primary connection + fallbacks.
         let override_plan = setting.resolve_routed_plan(ProviderScene::Orchestrator, "claude-3-5-haiku");

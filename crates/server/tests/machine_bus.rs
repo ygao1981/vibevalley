@@ -22,7 +22,7 @@ use vibevalley_protocol::{
     SCOPE_REMOTE_MACHINE,
 };
 use vibevalley_runtime::machine::RuntimeRef as RtRuntimeRef;
-use vibevalley_runtime::oar::{ContentBlock, Event, EventKind, SessionOptions, StopReason, Usage};
+use vibevalley_runtime::oar::{ContentBlock, Event, EventKind, PermissionMode, SessionOptions, StopReason, Usage};
 use vibevalley_server::gateway::http::serve;
 
 type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -636,7 +636,13 @@ fn remote_session_disconnect_reconnect_replays_losslessly_and_skips_local_worktr
 
     let rt_thread = std::thread::spawn(move || {
         vibevalley_runtime::rt::block_on(async move {
-            let sess = rt.open(SessionOptions::default()).await.unwrap();
+            let sess = rt
+                .open(SessionOptions {
+                    permission_mode: PermissionMode::Bypass,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             sess.steer(vec![ContentBlock::Text("focus tests".into())]).await.unwrap();
             sess.queue(vec![ContentBlock::Text("then lint".into())]).await.unwrap();
             sess.set_config(Some("o3"), Some("high"), None).await.unwrap();

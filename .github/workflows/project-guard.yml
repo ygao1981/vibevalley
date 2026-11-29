@@ -1,0 +1,33 @@
+name: Project context guard
+
+on:
+  push:
+    branches: [feat/project-privacy-guard]
+    paths:
+      - "tools/project_guard/**"
+      - ".github/workflows/project-guard.yml"
+  pull_request:
+    paths:
+      - "tools/project_guard/**"
+      - ".github/workflows/project-guard.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-regressions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check Python runtime
+        run: python --version
+      - name: Run offline security regressions
+        run: python -m unittest discover -s tools/project_guard -p "test_*.py" -v
